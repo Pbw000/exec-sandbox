@@ -49,8 +49,9 @@ const NAMESPACE_CLONE_BITS: [u64; 6] = [
 /// privilege gates for unprivileged callers and are denied outright.
 const BLOCKED_SOCKET_DOMAINS: [u64; 4] = [2, 10, 16, 17];
 
-/// Flat deny list: every invocation returns `EPERM`.
-const BLOCKED_SYSCALLS: [libc::c_long; 35] = [
+/// Flat deny list: every invocation returns `EPERM`. The entry set mirrors
+/// the 47 syscalls blocked by `dip-exec` logic v0.1 (commit 7cd69e6).
+const BLOCKED_SYSCALLS: [libc::c_long; 47] = [
     libc::SYS_ptrace,
     libc::SYS_syslog,
     libc::SYS_setuid,
@@ -73,6 +74,7 @@ const BLOCKED_SYSCALLS: [libc::c_long; 35] = [
     libc::SYS_iopl,
     libc::SYS_ioperm,
     libc::SYS_init_module,
+    libc::SYS_finit_module,
     libc::SYS_delete_module,
     libc::SYS_quotactl,
     libc::SYS_kexec_load,
@@ -86,6 +88,17 @@ const BLOCKED_SYSCALLS: [libc::c_long; 35] = [
     libc::SYS_fanotify_init,
     libc::SYS_name_to_handle_at,
     libc::SYS_open_by_handle_at,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_bpf,
+    libc::SYS_userfaultfd,
+    libc::SYS_open_tree,
+    libc::SYS_move_mount,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_mount_setattr,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -190,6 +203,28 @@ mod tests {
     #[test]
     fn both_filters_assemble() {
         compile_ok();
+    }
+
+    #[test]
+    fn deny_list_matches_the_dip_exec_baseline() {
+        // Keep in lockstep with dip-exec's seccomp baseline (47 entries).
+        assert_eq!(BLOCKED_SYSCALLS.len(), 47);
+        for expected in [
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_bpf,
+            libc::SYS_userfaultfd,
+            libc::SYS_finit_module,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_fsmount,
+            libc::SYS_fspick,
+            libc::SYS_mount_setattr,
+        ] {
+            assert!(BLOCKED_SYSCALLS.contains(&expected), "missing {expected}");
+        }
     }
 
     #[test]

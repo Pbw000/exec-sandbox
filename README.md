@@ -136,10 +136,14 @@ byte for byte against the source config.
 A deny-by-default filter is installed after the privilege drop and cannot be
 removed:
 
-- flat `EPERM` list: ptrace, syslog, the `*setuid` family, `capset`,
-  mknod/mount/umount/pivot_root/swap*, reboot, iopl/ioperm, module loading,
-  quotactl, kexec, keyctl, `unshare`, `setns`, `perf_event_open`,
-  `fanotify_init`, `name_to_handle_at`/`open_by_handle_at`;
+- flat `EPERM` list (47 syscalls, same set as the dip-exec baseline): ptrace,
+  syslog, the `*setuid` family, `capset`, mknod, the mount family
+  (`mount`/`umount2`/`pivot_root`/`open_tree`/`move_mount`/`fsopen`/`fsconfig`/
+  `fsmount`/`fspick`/`mount_setattr`), swap*, reboot, iopl/ioperm,
+  `init_module`/`finit_module`/`delete_module`, quotactl, kexec, the keyring
+  family, `unshare`, `setns`, `perf_event_open`, `fanotify_init`,
+  `name_to_handle_at`/`open_by_handle_at`, `process_vm_readv`/
+  `process_vm_writev`, `bpf`, `userfaultfd`;
 - `clone` with any namespace flag (`NEWNS`/`NEWUTS`/`NEWIPC`/`NEWUSER`/
   `NEWPID`/`NEWNET`) → `EPERM`, while fork/vfork/threads keep working;
 - `socket` with any family other than `AF_UNIX` → `EPERM`
@@ -164,9 +168,12 @@ Integration tests need a kernel with Landlock enabled (5.13+, ABI 4 for the
 network test) and, for the privilege-drop test, root. Without root the test
 observes the documented fail-closed exit 126; without Landlock the tests skip.
 
-Deploy: copy `target/release/exec-sandbox` next to the server binary; the
-directory must be writable by the install user before the binary is made
-immutable.
+Deploy: the policy sets `privileges.user`, so the wrapper must start as root
+and drop to the student account; install it as `4750 root:<server-group>`
+(setuid root, executable only by the server's group) next to the server
+binary. Without the privilege drop, every world-readable host file the policy
+lists under `ro` remains readable; the drop is what turns DAC into the read
+boundary, so a non-root start fails closed with exit 126.
 
 ## Security model / residual risks
 

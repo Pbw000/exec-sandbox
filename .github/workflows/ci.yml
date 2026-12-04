@@ -17,6 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The integration tests exercise the privilege drop: the wrapper
+      # requires the configured student account to exist (fail-closed).
+      - name: Create the student account
+        run: sudo useradd --system --no-create-home --shell /usr/sbin/nologin dip-student
+
       - name: Install pinned toolchain (rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.99.1
         with:
@@ -28,11 +33,19 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Build (release, locked)
         run: cargo build --release --locked
 
-      - name: Tests
-        run: cargo test --locked
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      # The policy sets `privileges.user`, so the wrapper must start as root
+      # and drop to dip-student; run the suite as root for the real path.
+      # Everything before this step builds as the runner user, so `target/`
+      # is already populated and this last step only writes test binaries.
+      - name: Tests (root, exercises the privilege drop)
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            cargo test --locked

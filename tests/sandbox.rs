@@ -191,6 +191,57 @@ fn kernel_attack_surface_is_blocked() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// The 47-entry flat deny list must cover the ctypes-reachable kernel
+/// primitives added on top of the original baseline (process_vm_*, bpf,
+/// userfaultfd, the fsopen mount family, finit_module).
+#[test]
+fn ctypes_kernel_primitives_are_blocked() {
+    if std::env::consts::ARCH != "x86_64" {
+        eprintln!(
+            "skipping ctypes_kernel_primitives_are_blocked: syscall numbers are x86_64-specific"
+        );
+        return;
+    }
+    if !python3_available() {
+        eprintln!("skipping ctypes_kernel_primitives_are_blocked: no python3");
+        return;
+    }
+    let Some(root) = sandbox_root("ctypes") else {
+        return;
+    };
+    let student = root.join("student");
+    let script = r#"import ctypes
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+checks = {
+    "process_vm_readv": 310,
+    "process_vm_writev": 311,
+    "finit_module": 313,
+    "bpf": 321,
+    "userfaultfd": 323,
+    "open_tree": 428,
+    "move_mount": 429,
+    "fsopen": 430,
+    "fsconfig": 431,
+    "fsmount": 432,
+    "fspick": 433,
+    "mount_setattr": 442,
+}
+bad = []
+for name, nr in checks.items():
+    ctypes.set_errno(0)
+    libc.syscall(nr, 0, 0, 0, 0, 0, 0)
+    errno = ctypes.get_errno()
+    if errno != 1:
+        bad.append((name, errno))
+print("bad=%r" % bad if bad else "ok")
+raise SystemExit(0 if not bad else 1)
+"#;
+    let output = run(&student, &["python3", "-c", script]);
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// The baked rlimits must be visible inside the sandbox (bash `ulimit`
 /// reports soft limits): nproc 12, nofile 256, core 0 per sandbox.toml.
 #[test]
