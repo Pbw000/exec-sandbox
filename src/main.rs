@@ -46,7 +46,7 @@ fn main() -> ExitCode {
     let _argv0 = argv.next();
     match args::parse(argv) {
         Ok(args::Action::Help) => {
-            print_help();
+            args::print_help();
             ExitCode::SUCCESS
         }
         Ok(args::Action::Policy) => {
@@ -55,43 +55,10 @@ fn main() -> ExitCode {
         }
         Ok(args::Action::Run(invocation)) => sandbox::run(invocation),
         Err(error) => {
-            eprintln!("exec-sandbox: {error}");
-            eprintln!("exec-sandbox: run `exec-sandbox --help` for usage");
+            let _ = error.print();
             ExitCode::from(EXIT_USAGE)
         }
     }
-}
-
-fn print_help() {
-    println!(
-        "\
-exec-sandbox -- fail-closed Landlock + seccomp sandbox wrapper
-
-USAGE:
-  exec-sandbox --cwd <DIR> [--env KEY=VALUE]... [--kill-after SECS] -- <PROGRAM> [ARGS...]
-  exec-sandbox --policy
-  exec-sandbox --help
-
-ARGS:
-  --cwd <DIR>         Mandatory. Absolute path of the only writable root.
-                      Canonicalized once; must exist and must not be `/`.
-  --env KEY=VALUE     Repeatable. Applied after the wrapper defaults; KEY must
-                      be a POSIX environment name. The inherited environment
-                      is cleared first (no server secrets leak into sandboxed
-                      code).
-  --kill-after SECS   Optional. Fork a root watchdog that SIGKILLs the child
-                      process group after SECS seconds, regardless of what the
-                      child does. Without it no watchdog runs.
-  --                  Mandatory separator. Everything after it is the exact
-                      argv of the target program; no shell is involved.
-  --policy            Print the baked policy (digest, ABI, rule paths) and exit.
-
-EXIT CODES:
-  2    usage error
-  125  Landlock unavailable on this kernel (fail-closed)
-  126  sandbox setup failed (fail-closed)
-  127  exec of the target program failed"
-    );
 }
 
 fn print_policy() {

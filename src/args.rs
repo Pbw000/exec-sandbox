@@ -1,4 +1,10 @@
-//! Command-line parsing (platform-neutral, unit-tested).
+//! Command-line parsing.
+//!
+//! The CLI shape is declared with `clap` (derive); the semantic validation
+//! that used to live in hand-written parsing (canonicalizing `--cwd`,
+//! validating `--env KEY=VALUE`, rejecting `--kill-after 0`) runs right after
+//! the clap parse and is reported through `clap::Error`, so every usage
+//! failure still exits 2 with a clap-style diagnostic.
 //!
 //! ```text
 //! exec-sandbox --cwd <DIR> [--env KEY=VALUE]... [--kill-after SECS] -- <PROGRAM> [ARGS...]
@@ -10,8 +16,78 @@
 //! involved, so shell metacharacters in arguments are inert.
 
 use std::ffi::OsString;
-use std::fmt;
 use std::path::{Path, PathBuf};
+
+use clap::{CommandFactory, Parser, error::ErrorKind};
+
+/// Exit-code contract, rendered under `--help` (and part of the documented
+/// contract that the server relies on).
+const EXIT_CODES_HELP: &str = "\
+EXIT CODES:
+  2    usage error
+  125  Landlock unavailable on this kernel (fail-closed)
+  126  sandbox setup failed (fail-closed)
+  127  exec of the target program failed";
+
+/// Declarative CLI definition; every field is validated further below where
+/// the check needs real filesystem access or non-UTF-8 values.
+#[derive(Debug, Parser)]
+#[command(
+    name = "exec-sandbox",
+    about = "Fail-closed Landlock + seccomp sandbox wrapper",
+    after_help = EXIT_CODES_HELP,
+    disable_version_flag = true
+)]
+struct Cli {
+    /// Print the baked policy (digest, ABI, rule paths) and exit.
+    #[arg(long, exclusive = true)]
+    policy: bool,
+
+    /// Mandatory. Absolute path of the only writable root. Canonicalized
+    /// once; must exist and must not be `/`.
+    #[arg(
+        long,
+        value_name = "DIR",
+        required_unless_present = "policy",
+        help = "Mandatory. Absolute path of the only writable root. Canonicalized once; \
+                must exist and must not be `/`."
+    )]
+    cwd: Option<PathBuf>,
+
+    /// Repeatable environment override, applied after the wrapper defaults.
+    /// The inherited environment is cleared first (no server secrets leak
+    /// into sandboxed code).
+    #[arg(
+        long = "env",
+        value_name = "KEY=VALUE",
+        help = "Repeatable. Applied after the wrapper defaults; KEY must be a POSIX \
+                environment name. The inherited environment is cleared first."
+    )]
+    env: Vec<OsString>,
+
+    /// Fork a root watchdog that SIGKILLs the child process group after SECS
+    /// seconds.
+    #[arg(
+        long = "kill-after",
+        value_name = "SECS",
+        value_parser = parse_kill_after,
+        help = "Optional. Fork a root watchdog that SIGKILLs the child process group \
+                after SECS seconds, regardless of what the child does."
+    )]
+    kill_after: Option<u64>,
+
+    /// Everything after `--` is the exact argv of the target program.
+    #[arg(
+        last = true,
+        allow_hyphen_values = true,
+        num_args = 1..,
+        value_name = "PROGRAM",
+        required_unless_present = "policy",
+        help = "Mandatory separator. Everything after `--` is the exact argv of the \
+                target program; no shell is involved."
+    )]
+    command: Vec<OsString>,
+}
 
 #[derive(Debug)]
 pub enum Action {
@@ -34,138 +110,78 @@ pub struct Invocation {
     pub argv: Vec<OsString>,
 }
 
-#[derive(Debug)]
-pub enum UsageError {
-    MissingOptionValue(&'static str),
-    DuplicateOption(&'static str),
-    UnknownOption(OsString),
-    UnexpectedArgument(OsString),
-    MalformedEnv(OsString),
-    MissingCwd,
-    MissingProgram,
-    MalformedKillAfter(OsString),
-    CwdNotAbsolute(PathBuf),
-    CwdUnresolvable {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    CwdNotDirectory(PathBuf),
-    CwdIsFilesystemRoot,
+/// Parses the wrapper's own CLI. `--help`/`-h` become [`Action::Help`] so the
+/// caller controls the output stream; every other failure is a `clap::Error`
+/// whose `exit_code()` is 2.
+pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Action, clap::Error> {
+    // `try_parse_from` expects `argv[0]`; the caller passes only the options
+    // (it strips the real `argv[0]`), so supply the program name here.
+    let argv = std::iter::once(OsString::from("exec-sandbox")).chain(arguments);
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            return Ok(Action::Help);
+        }
+        Err(error) => return Err(error),
+    };
+    if cli.policy {
+        return Ok(Action::Policy);
+    }
+
+    let cwd = validate_cwd(cli.cwd.ok_or_else(missing_cwd)?).map_err(usage)?;
+    let env = cli
+        .env
+        .into_iter()
+        .map(parse_env)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(usage)?;
+
+    let mut command = cli.command.into_iter();
+    let program = command
+        .next()
+        .ok_or_else(|| usage("missing program (expected `-- <PROGRAM> [ARGS...]`)"))?;
+    Ok(Action::Run(Invocation {
+        cwd,
+        env,
+        kill_after: cli.kill_after,
+        program,
+        argv: command.collect(),
+    }))
 }
 
-impl fmt::Display for UsageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingOptionValue(option) => write!(f, "option {option} requires a value"),
-            Self::DuplicateOption(option) => write!(f, "option {option} given more than once"),
-            Self::UnknownOption(argument) => write!(f, "unknown option {argument:?}"),
-            Self::UnexpectedArgument(argument) => {
-                write!(f, "unexpected argument {argument:?} (options end at `--`)")
-            }
-            Self::MalformedEnv(argument) => write!(
-                f,
-                "malformed --env value {argument:?} (expected KEY=VALUE with a POSIX name)"
-            ),
-            Self::MissingCwd => write!(f, "missing mandatory option --cwd"),
-            Self::MissingProgram => {
-                write!(f, "missing program (expected `-- <PROGRAM> [ARGS...]`)")
-            }
-            Self::MalformedKillAfter(argument) => write!(
-                f,
-                "malformed --kill-after value {argument:?} (expected a positive integer)"
-            ),
-            Self::CwdNotAbsolute(path) => write!(f, "--cwd must be absolute: {path:?}"),
-            Self::CwdUnresolvable { path, source } => {
-                write!(f, "--cwd {path:?} cannot be resolved: {source}")
-            }
-            Self::CwdNotDirectory(path) => write!(f, "--cwd is not a directory: {path:?}"),
-            Self::CwdIsFilesystemRoot => {
-                write!(f, "refusing the filesystem root as the writable --cwd")
-            }
-        }
+/// Renders the clap help (used for `--help`/`-h`).
+pub fn print_help() {
+    let mut command = Cli::command();
+    let _ = command.print_help();
+    println!();
+}
+
+fn usage(message: impl Into<String>) -> clap::Error {
+    Cli::command().error(ErrorKind::ValueValidation, message.into())
+}
+
+fn missing_cwd() -> clap::Error {
+    usage("missing mandatory option --cwd")
+}
+
+/// Positive integer seconds, matching the original parser's contract.
+fn parse_kill_after(text: &str) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(secs) if secs >= 1 => Ok(secs),
+        _ => Err(format!(
+            "malformed --kill-after value {text:?} (expected a positive integer)"
+        )),
     }
 }
 
-impl std::error::Error for UsageError {}
-
-pub fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Action, UsageError> {
-    let mut cwd: Option<PathBuf> = None;
-    let mut env: Vec<(OsString, OsString)> = Vec::new();
-    let mut kill_after: Option<u64> = None;
-
-    loop {
-        let Some(argument) = arguments.next() else {
-            return Err(if cwd.is_none() {
-                UsageError::MissingCwd
-            } else {
-                UsageError::MissingProgram
-            });
-        };
-
-        match argument.to_str() {
-            Some("--help" | "-h") => return Ok(Action::Help),
-            Some("--policy") => return Ok(Action::Policy),
-            Some("--cwd") => {
-                if cwd.is_some() {
-                    return Err(UsageError::DuplicateOption("--cwd"));
-                }
-                let value = arguments
-                    .next()
-                    .ok_or(UsageError::MissingOptionValue("--cwd"))?;
-                if value.is_empty() {
-                    return Err(UsageError::MissingOptionValue("--cwd"));
-                }
-                cwd = Some(PathBuf::from(value));
-            }
-            Some("--env") => {
-                let value = arguments
-                    .next()
-                    .ok_or(UsageError::MissingOptionValue("--env"))?;
-                env.push(parse_env(value)?);
-            }
-            Some(flag) if flag.starts_with("--env=") => {
-                env.push(parse_env(OsString::from(&flag["--env=".len()..]))?);
-            }
-            Some("--kill-after") => {
-                if kill_after.is_some() {
-                    return Err(UsageError::DuplicateOption("--kill-after"));
-                }
-                let value = arguments
-                    .next()
-                    .ok_or(UsageError::MissingOptionValue("--kill-after"))?;
-                kill_after = Some(parse_kill_after(value)?);
-            }
-            Some(flag) if flag.starts_with("--kill-after=") => {
-                let text = flag["--kill-after=".len()..].to_string();
-                match text.parse::<u64>() {
-                    Ok(secs) if secs >= 1 => kill_after = Some(secs),
-                    _ => {
-                        return Err(UsageError::MalformedKillAfter(OsString::from(text)));
-                    }
-                }
-            }
-            Some("--") => {
-                let program = arguments.next().ok_or(UsageError::MissingProgram)?;
-                let argv: Vec<OsString> = arguments.collect();
-                let cwd = cwd.ok_or(UsageError::MissingCwd)?;
-                return Ok(Action::Run(Invocation {
-                    cwd: validate_cwd(cwd)?,
-                    env,
-                    kill_after,
-                    program,
-                    argv,
-                }));
-            }
-            Some(flag) if flag.starts_with("--") => {
-                return Err(UsageError::UnknownOption(argument));
-            }
-            Some(_) | None => return Err(UsageError::UnexpectedArgument(argument)),
-        }
-    }
-}
-
-fn parse_env(value: OsString) -> Result<(OsString, OsString), UsageError> {
-    let malformed = || UsageError::MalformedEnv(value.clone());
+fn parse_env(value: OsString) -> Result<(OsString, OsString), String> {
+    let malformed =
+        || format!("malformed --env value {value:?} (expected KEY=VALUE with a POSIX name)");
     let text = value.to_str().ok_or_else(malformed)?;
     let (key, val) = text.split_once('=').ok_or_else(malformed)?;
     let mut bytes = key.bytes();
@@ -181,28 +197,17 @@ fn parse_env(value: OsString) -> Result<(OsString, OsString), UsageError> {
     Ok((OsString::from(key), OsString::from(val)))
 }
 
-fn parse_kill_after(value: OsString) -> Result<u64, UsageError> {
-    let malformed = || UsageError::MalformedKillAfter(value.clone());
-    let text = value.to_str().ok_or_else(malformed)?;
-    text.parse::<u64>()
-        .ok()
-        .filter(|secs| *secs >= 1)
-        .ok_or_else(malformed)
-}
-
-fn validate_cwd(path: PathBuf) -> Result<PathBuf, UsageError> {
+fn validate_cwd(path: PathBuf) -> Result<PathBuf, String> {
     if !path.is_absolute() {
-        return Err(UsageError::CwdNotAbsolute(path));
+        return Err(format!("--cwd must be absolute: {path:?}"));
     }
-    let canonical = std::fs::canonicalize(&path).map_err(|source| UsageError::CwdUnresolvable {
-        path: path.clone(),
-        source,
-    })?;
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|source| format!("--cwd {path:?} cannot be resolved: {source}"))?;
     if canonical == Path::new("/") {
-        return Err(UsageError::CwdIsFilesystemRoot);
+        return Err("refusing the filesystem root as the writable --cwd".to_owned());
     }
     if !canonical.is_dir() {
-        return Err(UsageError::CwdNotDirectory(canonical));
+        return Err(format!("--cwd is not a directory: {canonical:?}"));
     }
     Ok(canonical)
 }
@@ -212,7 +217,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn parse_args(items: &[&str]) -> Result<Action, UsageError> {
+    fn parse_args(items: &[&str]) -> Result<Action, clap::Error> {
         parse(items.iter().map(OsString::from))
     }
 
@@ -228,6 +233,11 @@ mod tests {
             Action::Run(invocation) => invocation,
             Action::Policy | Action::Help => panic!("expected Run"),
         }
+    }
+
+    #[track_caller]
+    fn assert_usage_error(error: &clap::Error) {
+        assert_eq!(error.exit_code(), 2, "{error}");
     }
 
     #[test]
@@ -247,40 +257,29 @@ mod tests {
     #[test]
     fn requires_mandatory_separator() {
         let dir = existing_dir();
-        let error = parse_args(&["--cwd", &dir, "bash"]).unwrap_err();
-        assert!(
-            matches!(error, UsageError::UnexpectedArgument(_)),
-            "{error}"
-        );
+        assert_usage_error(&parse_args(&["--cwd", &dir, "bash"]).unwrap_err());
     }
 
     #[test]
     fn rejects_unknown_option() {
-        let error = parse_args(&["--nope", "x"]).unwrap_err();
-        assert!(matches!(error, UsageError::UnknownOption(_)), "{error}");
+        assert_usage_error(&parse_args(&["--nope", "x"]).unwrap_err());
     }
 
     #[test]
     fn rejects_duplicate_cwd() {
         let dir = existing_dir();
-        let error = parse_args(&["--cwd", &dir, "--cwd", &dir, "--", "true"]).unwrap_err();
-        assert!(
-            matches!(error, UsageError::DuplicateOption("--cwd")),
-            "{error}"
-        );
+        assert_usage_error(&parse_args(&["--cwd", &dir, "--cwd", &dir, "--", "true"]).unwrap_err());
     }
 
     #[test]
     fn rejects_missing_program() {
         let dir = existing_dir();
-        let error = parse_args(&["--cwd", &dir, "--"]).unwrap_err();
-        assert!(matches!(error, UsageError::MissingProgram), "{error}");
+        assert_usage_error(&parse_args(&["--cwd", &dir, "--"]).unwrap_err());
     }
 
     #[test]
     fn requires_cwd() {
-        let error = parse_args(&["--", "true"]).unwrap_err();
-        assert!(matches!(error, UsageError::MissingCwd), "{error}");
+        assert_usage_error(&parse_args(&["--", "true"]).unwrap_err());
     }
 
     #[test]
@@ -312,17 +311,15 @@ mod tests {
         let dir = existing_dir();
         for bad in ["NOEQUALS", "1BAD=x", "=x", "BAD-NAME=x"] {
             let error = parse_args(&["--env", bad, "--cwd", &dir, "--", "true"]).unwrap_err();
-            assert!(
-                matches!(error, UsageError::MalformedEnv(_)),
-                "{bad}: {error}"
-            );
+            assert_usage_error(&error);
         }
     }
 
     #[test]
     fn rejects_relative_cwd() {
         let error = parse_args(&["--cwd", "relative/dir", "--", "true"]).unwrap_err();
-        assert!(matches!(error, UsageError::CwdNotAbsolute(_)), "{error}");
+        assert_usage_error(&error);
+        assert!(error.to_string().contains("must be absolute"), "{error}");
     }
 
     #[test]
@@ -333,23 +330,29 @@ mod tests {
             .expect("temp dir is UTF-8")
             .to_owned();
         let error = parse_args(&["--cwd", &missing, "--", "true"]).unwrap_err();
-        assert!(
-            matches!(error, UsageError::CwdUnresolvable { .. }),
-            "{error}"
-        );
+        assert_usage_error(&error);
+        assert!(error.to_string().contains("cannot be resolved"), "{error}");
     }
 
     #[cfg(unix)]
     #[test]
     fn rejects_filesystem_root_cwd() {
         let error = parse_args(&["--cwd", "/", "--", "true"]).unwrap_err();
-        assert!(matches!(error, UsageError::CwdIsFilesystemRoot), "{error}");
+        assert_usage_error(&error);
+        assert!(error.to_string().contains("filesystem root"), "{error}");
     }
 
     #[test]
     fn parses_help_and_policy() {
         assert!(matches!(parse_args(&["--help"]).unwrap(), Action::Help));
+        assert!(matches!(parse_args(&["-h"]).unwrap(), Action::Help));
         assert!(matches!(parse_args(&["--policy"]).unwrap(), Action::Policy));
+    }
+
+    #[test]
+    fn policy_is_exclusive() {
+        let dir = existing_dir();
+        assert_usage_error(&parse_args(&["--policy", "--cwd", &dir]).unwrap_err());
     }
 
     #[test]
@@ -366,14 +369,13 @@ mod tests {
     #[test]
     fn rejects_malformed_kill_after() {
         let dir = existing_dir();
-        for bad in ["0", "-1", "abc", ""] {
+        for bad in ["0", "abc", ""] {
             let error =
                 parse_args(&["--kill-after", bad, "--cwd", &dir, "--", "true"]).unwrap_err();
-            assert!(
-                matches!(error, UsageError::MalformedKillAfter(_)),
-                "{bad}: {error}"
-            );
+            assert_usage_error(&error);
         }
+        let error = parse_args(&["--kill-after", "-1", "--cwd", &dir, "--", "true"]).unwrap_err();
+        assert_usage_error(&error);
         let error = parse_args(&[
             "--kill-after",
             "1",
@@ -385,7 +387,7 @@ mod tests {
             "true",
         ])
         .unwrap_err();
-        assert!(matches!(error, UsageError::DuplicateOption("--kill-after")));
+        assert_usage_error(&error);
     }
 
     #[test]

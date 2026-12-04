@@ -12,6 +12,7 @@ This is a rewrite of `dip-exec` on high-level, memory-safe abstractions:
 | seccomp-bpf | hand-assembled BPF + `prctl` | [`seccompiler`](https://crates.io/crates/seccompiler) 0.5 (pure-Rust compiler used by Firecracker) |
 | credentials, rlimits, fork/wait/kill, chown | `libc` directly | [`nix`](https://crates.io/crates/nix) 0.32 wrappers |
 | exec / PATH lookup | `execvp` + `CString` arrays | `std::process::Command` + explicit PATH resolution |
+| CLI parsing | hand-written argv loop | [`clap`](https://crates.io/crates/clap) 4 derive (semantic checks still return exit 2) |
 | policy file | custom line-oriented `sandbox.conf` | `config/sandbox.toml` |
 
 The **policy semantics are identical**: same rule classes, same rights gated by
