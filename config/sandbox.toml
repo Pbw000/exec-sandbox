@@ -1,0 +1,139 @@
+# exec-sandbox policy -- baked into the binary at build time.
+#
+# Everything is read by build.rs, validated, and emitted as `&'static`
+# constants plus an FNV-1a digest of this file's raw bytes. Changing the
+# policy therefore requires a rebuild; `exec-sandbox --policy` prints what is
+# baked into the running binary.
+#
+# The writable student directory is NOT configured here: it is the mandatory
+# runtime argument `--cwd <DIR>`. Everything not granted below (or via --cwd)
+# is denied by the kernel.
+
+# --- network ---------------------------------------------------------------
+# Reject every TCP bind/connect through the Landlock network scope
+# (kernel ABI >= 4, Linux 6.7+). Student code has no legitimate outbound
+# destination: pip/venv are baked into the shared read-only environment and
+# the host network carries the tailnet, the server API and the cloud metadata
+# endpoint. TCP is denied by Landlock; the remaining families (UDP/ICMP/raw)
+# are cut by the built-in seccomp filter.
+[network]
+deny = true
+
+# --- privilege drop --------------------------------------------------------
+# Student code must never run as root: without this, root overrides the
+# discretionary access bits on every world-readable file (/etc/shadow among
+# them) and Landlock cannot help, because it has no read-deny.
+[privileges]
+user = "dip-student"
+
+# --- environment -----------------------------------------------------------
+# Default PATH inside the sandbox. The shared read-only Python environment
+# (`/opt/dip/py`, granted `rx` below) precedes the system directories so that
+# `python3` resolves to the warmed venv; a missing directory is simply skipped
+# by PATH lookup. `--env PATH=...` overrides it at runtime.
+[environment]
+path = "/opt/dip/py/bin:/usr/local/bin:/usr/bin:/bin"
+
+# --- resource limits -------------------------------------------------------
+# `resource` is one of cpu/fsize/core/nproc/nofile/memlock/as. `soft`/`hard`
+# accept a decimal byte/count/second value, an `inf` keyword, or one of the
+# K/M/G (KiB/MiB/GiB) binary suffixes.
+#
+# Three-way memory strategy on the 3 GiB VM: 1 GiB of virtual address space
+# per process (enough for matplotlib/reportlab peaks), 12 processes soft /
+# 16 hard (fork bomb containment; joblib multiprocessing stays off), 300 s of
+# CPU per process.
+[[limits]]
+resource = "as"
+soft = "1GiB"
+hard = "1GiB"
+
+[[limits]]
+resource = "nproc"
+soft = 12
+hard = 16
+
+[[limits]]
+resource = "cpu"
+soft = 300
+hard = 300
+
+# Individual files stay small; disk is shared with the server.
+[[limits]]
+resource = "fsize"
+soft = "32MiB"
+hard = "32MiB"
+
+# Core dumps are memory disclosures, not debugging aids.
+[[limits]]
+resource = "core"
+soft = 0
+hard = 0
+
+[[limits]]
+resource = "memlock"
+soft = 0
+hard = 0
+
+[[limits]]
+resource = "nofile"
+soft = 256
+hard = 512
+
+# --- filesystem rules ------------------------------------------------------
+# Classes:
+#   ro   read_file + read_dir
+#   rx   ro + execute
+#   x    execute only (directory traversal / exec)
+#   rw   full filesystem rights (every ABI-supported bit)
+#
+# `x "/"` is the smallest expression of Landlock's ancestor requirement:
+# every ancestor directory of a granted path needs EXECUTE before the path can
+# be reached at all. Traversal and execution are therefore allowed anywhere,
+# while reads and writes stay governed by the rules below.
+[paths]
+ro = [
+  # Dynamic loader / libc / system libraries.
+  # NOTE: /etc is granted as a whitelist of individual files and
+  # subdirectories, never as a whole: whole-/etc read access would expose
+  # /etc/shadow, SSH host keys and the network configuration to student code.
+  # /etc/ld.so.cache is mandatory (execve resolves shared libraries there).
+  "/etc/ld.so.cache",
+  "/etc/nsswitch.conf",
+  "/etc/hosts",
+  "/etc/resolv.conf",
+  "/etc/passwd",
+  "/etc/group",
+  "/etc/localtime",
+  "/etc/timezone",
+  "/etc/ssl",
+  "/etc/ca-certificates.conf",
+  "/etc/mime.types",
+  "/etc/fonts",
+  "/etc/python3",
+  "/lib",
+  "/lib64",
+  "/usr/lib",
+  "/usr/lib64",
+  "/usr/lib32",
+  # Shared read-only data (locale, TLS certificates, package data).
+  "/usr/share",
+  "/usr/local/share",
+  # Device nodes needed by ordinary programs.
+  "/dev/urandom",
+  "/dev/zero",
+]
+rx = [
+  # Toolchains and interpreters.
+  "/bin",
+  "/sbin",
+  "/usr/bin",
+  "/usr/sbin",
+  "/usr/local/bin",
+  "/usr/local/sbin",
+  # Pre-installed shared Python environment (read-only; .pyc writes are
+  # redirected into the student dir via PYTHONPYCACHEPREFIX).
+  "/opt/dip/py",
+]
+x = ["/"]
+rw = ["/dev/null"]

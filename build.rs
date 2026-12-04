@@ -1,0 +1,297 @@
+//! Build script: parses `config/sandbox.toml` and bakes it into compile-time
+//! constants.
+//!
+//! The generated `$OUT_DIR/sandbox_policy.rs` carries:
+//!
+//! * `CONFIG_DIGEST` -- FNV-1a 64 of the raw TOML bytes, so a deployed
+//!   binary's policy can be verified with `exec-sandbox --policy`;
+//! * `DENY_NETWORK`, `STUDENT_USER`, `DEFAULT_PATH`;
+//! * `RLIMITS` -- `(RlimitResource, soft, hard)` tuples;
+//! * `RO_PATHS` / `RX_PATHS` / `X_PATHS` / `RW_PATHS`.
+//!
+//! Validation happens here, at build time, so a malformed policy can never
+//! produce a binary: unknown keys are rejected, paths must be absolute and
+//! normalized, duplicates are refused, `rw "/"` is refused, and every limit
+//! must resolve to a known resource with `soft <= hard`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+/// One parsed `config/sandbox.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyFile {
+    #[serde(default)]
+    network: NetworkSection,
+    #[serde(default)]
+    privileges: PrivilegesSection,
+    #[serde(default)]
+    environment: EnvironmentSection,
+    #[serde(default)]
+    limits: Vec<LimitEntry>,
+    #[serde(default)]
+    paths: PathsSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkSection {
+    #[serde(default)]
+    deny: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivilegesSection {
+    #[serde(default)]
+    user: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentSection {
+    path: String,
+}
+
+impl Default for EnvironmentSection {
+    fn default() -> Self {
+        Self {
+            path: "/usr/local/bin:/usr/bin:/bin".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitEntry {
+    resource: String,
+    /// Decimal, `inf`, or a K/M/G (KiB/MiB/GiB) suffixed quantity.
+    soft: Quantity,
+    hard: Quantity,
+}
+
+/// A limit value as written in the TOML file.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Quantity {
+    Integer(u64),
+    Text(String),
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathsSection {
+    #[serde(default)]
+    ro: Vec<String>,
+    #[serde(default)]
+    rx: Vec<String>,
+    #[serde(default)]
+    x: Vec<String>,
+    #[serde(default)]
+    rw: Vec<String>,
+}
+
+/// Generated `RlimitResource` variant names, in text form.
+const RESOURCES: [(&str, &str); 7] = [
+    ("cpu", "Cpu"),
+    ("fsize", "Fsize"),
+    ("core", "Core"),
+    ("nproc", "Nproc"),
+    ("nofile", "NoFile"),
+    ("memlock", "MemLock"),
+    ("as", "As"),
+];
+
+fn main() {
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let config_path = manifest_dir.join("config").join("sandbox.toml");
+    println!("cargo:rerun-if-changed={}", config_path.display());
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let raw = fs::read(&config_path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", config_path.display()));
+    let text = std::str::from_utf8(&raw)
+        .unwrap_or_else(|error| panic!("{} must be UTF-8: {error}", config_path.display()));
+    let policy: PolicyFile = toml::from_str(text)
+        .unwrap_or_else(|error| panic!("{} is not a valid policy: {error}", config_path.display()));
+
+    let mut limits = Vec::with_capacity(policy.limits.len());
+    for entry in &policy.limits {
+        let variant = RESOURCES
+            .iter()
+            .find(|(name, _)| *name == entry.resource)
+            .map(|(_, variant)| *variant)
+            .unwrap_or_else(|| {
+                panic!(
+                    "config/sandbox.toml: unknown rlimit resource `{}` (expected one of {})",
+                    entry.resource,
+                    RESOURCES
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            });
+        let soft = resolve_quantity(&entry.soft);
+        let hard = resolve_quantity(&entry.hard);
+        assert!(
+            soft <= hard,
+            "config/sandbox.toml: rlimit {variant} soft limit {soft} exceeds the hard limit {hard}"
+        );
+        limits.push((variant, soft, hard));
+    }
+
+    validate_account(&policy.privileges.user);
+    validate_path_list(&policy.paths);
+
+    // FNV-1a 64 over the raw config bytes: stable, dependency-free, and
+    // printed by `--policy` so deployments can be compared byte for byte.
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &raw {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    let mut out = String::new();
+    out.push_str("// @generated by build.rs from config/sandbox.toml -- do not edit.\n");
+    let _ = writeln!(out, "pub const CONFIG_DIGEST: u64 = 0x{digest:016x};");
+    let _ = writeln!(
+        out,
+        "pub const DENY_NETWORK: bool = {};",
+        policy.network.deny
+    );
+    let _ = writeln!(
+        out,
+        "pub const STUDENT_USER: &str = {:?};",
+        policy.privileges.user
+    );
+    let _ = writeln!(
+        out,
+        "pub const DEFAULT_PATH: &str = {:?};",
+        policy.environment.path
+    );
+    let _ = writeln!(
+        out,
+        "pub static RLIMITS: &[(RlimitResource, u64, u64)] = &["
+    );
+    for (variant, soft, hard) in &limits {
+        let _ = writeln!(out, "    (RlimitResource::{variant}, {soft}, {hard}),");
+    }
+    out.push_str("];\n");
+    for (name, list) in [
+        ("RO_PATHS", &policy.paths.ro),
+        ("RX_PATHS", &policy.paths.rx),
+        ("X_PATHS", &policy.paths.x),
+        ("RW_PATHS", &policy.paths.rw),
+    ] {
+        let _ = writeln!(out, "pub static {name}: &[&str] = &[");
+        for path in list {
+            let _ = writeln!(out, "    {path:?},");
+        }
+        out.push_str("];\n");
+    }
+
+    let out_path =
+        PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("sandbox_policy.rs");
+    fs::write(&out_path, out)
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", out_path.display()));
+}
+
+/// Resolve a TOML limit value to the raw `u64` the kernel expects; `inf`
+/// becomes `RLIM_INFINITY` (all bits set).
+fn resolve_quantity(quantity: &Quantity) -> u64 {
+    const SUFFIXES: [(&str, u64); 6] = [
+        ("KiB", 1 << 10),
+        ("MiB", 1 << 20),
+        ("GiB", 1 << 30),
+        ("K", 1 << 10),
+        ("M", 1 << 20),
+        ("G", 1 << 30),
+    ];
+    match quantity {
+        Quantity::Integer(value) => *value,
+        Quantity::Text(text) => {
+            if text == "inf" {
+                return u64::MAX;
+            }
+            for (suffix, multiplier) in SUFFIXES {
+                if let Some(number) = text.strip_suffix(suffix) {
+                    let number: u64 = number.trim().parse().unwrap_or_else(|_| {
+                        panic!("config/sandbox.toml: `{text}` is not a valid limit")
+                    });
+                    return number.checked_mul(multiplier).unwrap_or_else(|| {
+                        panic!("config/sandbox.toml: `{text}` overflows a u64")
+                    });
+                }
+            }
+            text.parse().unwrap_or_else(|_| {
+                panic!(
+                    "config/sandbox.toml: `{text}` is neither a number, `inf`, nor a K/M/G quantity"
+                )
+            })
+        }
+    }
+}
+
+fn validate_account(name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let mut bytes = name.bytes();
+    let valid = match bytes.next() {
+        Some(first) if first.is_ascii_lowercase() || first == b'_' => bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        }),
+        _ => false,
+    };
+    assert!(
+        valid,
+        "config/sandbox.toml: `privileges.user` expects a lowercase POSIX account name (got `{name}`)"
+    );
+}
+
+fn validate_path_list(paths: &PathsSection) {
+    let mut seen: Vec<&str> = Vec::new();
+    for (class, list) in [
+        ("ro", &paths.ro),
+        ("rx", &paths.rx),
+        ("x", &paths.x),
+        ("rw", &paths.rw),
+    ] {
+        for path in list {
+            validate_path(path);
+            assert!(
+                !(class == "rw" && path == "/"),
+                "config/sandbox.toml: `rw = [\"/\"]` would defeat the sandbox"
+            );
+            assert!(
+                !seen.contains(&path.as_str()),
+                "config/sandbox.toml: duplicate path `{path}` (listed more than once across classes)"
+            );
+            seen.push(path);
+        }
+    }
+}
+
+fn validate_path(path: &str) {
+    assert!(
+        !path.is_empty(),
+        "config/sandbox.toml: empty path in `paths`"
+    );
+    assert!(
+        path.starts_with('/'),
+        "config/sandbox.toml: path must be absolute: `{path}`"
+    );
+    assert!(
+        !path.contains("//") && !path.contains("/./") && !path.contains("/../"),
+        "config/sandbox.toml: path must be normalized: `{path}`"
+    );
+    assert!(
+        path == "/" || !path.ends_with('/'),
+        "config/sandbox.toml: strip the trailing `/`: `{path}`"
+    );
+}

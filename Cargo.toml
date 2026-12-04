@@ -1,0 +1,27 @@
+[package]
+name = "exec-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fail-closed Landlock + seccomp sandbox wrapper for per-execution untrusted code"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+thiserror = "2"
+
+# The sandbox is Linux-only; on other targets the binary still builds (the
+# platform-neutral CLI parser is unit-tested everywhere) and fails closed.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+nix = { version = "0.32", features = ["fs", "process", "resource", "signal", "user"] }
+seccompiler = "0.5"
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
