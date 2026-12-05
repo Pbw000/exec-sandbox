@@ -39,10 +39,19 @@ path = "/opt/dip/py/bin:/usr/local/bin:/usr/bin:/bin"
 # accept a decimal byte/count/second value, an `inf` keyword, or one of the
 # K/M/G (KiB/MiB/GiB) binary suffixes.
 #
-# Three-way memory strategy on the 3 GiB VM: 1 GiB of virtual address space
-# per process (enough for matplotlib/reportlab peaks), 12 processes soft /
-# 16 hard (fork bomb containment; joblib multiprocessing stays off), 300 s of
-# CPU per process.
+# Memory strategy on the 3 GiB VM: 1 GiB of virtual address space per process
+# (enough for matplotlib/reportlab peaks), 300 s of CPU per process.
+#
+# NPROC counts *all* processes of the real UID (kernel 3.1+ re-checks it in
+# execve after a set*uid() drop), and every student shares `dip-student`, so
+# the value is a global budget: a single session peaks at ~10 processes
+# (shell pipelines, interpreter, build tools), 32/48 covers ~3 concurrent
+# students. Fork-bomb containment still rests on CPU 300 s, the 1 GiB AS cap
+# per process, and the watchdog's group SIGKILL; joblib multiprocessing stays
+# off. The UID itself must be unique on the host kernel (see the container
+# image: explicit UID 65530) — on a multi-tenant shared kernel a system-uid
+# collision inflates the count with other tenants' processes and every exec
+# fails with EAGAIN before the first command runs.
 [[limits]]
 resource = "as"
 soft = "1GiB"
@@ -50,8 +59,8 @@ hard = "1GiB"
 
 [[limits]]
 resource = "nproc"
-soft = 12
-hard = 16
+soft = 32
+hard = 48
 
 [[limits]]
 resource = "cpu"
