@@ -110,7 +110,12 @@ ro = [
   "/etc/ca-certificates.conf",
   "/etc/mime.types",
   "/etc/fonts",
+  # Python's sitecustomize lives under /etc/python<MAJOR.MINOR>/ on Debian and
+  # /usr/lib/python<VER>/sitecustomize.py is a symlink to it; grant every
+  # interpreter generation the images ship (24.04: 3.12, trixie: 3.13).
   "/etc/python3",
+  "/etc/python3.12",
+  "/etc/python3.13",
   "/lib",
   "/lib64",
   "/usr/lib",
