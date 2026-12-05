@@ -25,7 +25,7 @@ use nix::sys::resource::{Resource, setrlimit};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{
-    AccessFlags, ForkResult, Gid, Pid, Uid, User, access, chown, close, fork, getuid, setgid,
+    AccessFlags, ForkResult, Gid, Pid, Uid, User, access, chown, close, fork, geteuid, setgid,
     setgroups, setpgid, setuid,
 };
 
@@ -112,7 +112,10 @@ pub fn run(invocation: Invocation) -> ExitCode {
             return ExitCode::from(error.exit_code());
         }
     };
-    if account.is_some() && getuid() != Uid::from_raw(0) {
+    // Test the *effective* uid: the wrapper is installed setuid-root and is
+    // launched by the unprivileged server account, so the real uid is not root
+    // even though the process holds root privilege to perform the drop.
+    if account.is_some() && geteuid() != Uid::from_raw(0) {
         eprintln!(
             "exec-sandbox: policy requires a privilege drop to {STUDENT_USER:?} but the wrapper \
              did not start as root (fail-closed)"
