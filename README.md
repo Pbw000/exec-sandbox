@@ -136,7 +136,8 @@ byte for byte against the source config.
 A deny-by-default filter is installed after the privilege drop and cannot be
 removed:
 
-- flat `EPERM` list (47 syscalls, same set as the dip-exec baseline): ptrace,
+- flat `EPERM` list (52 syscalls: the 47 of the dip-exec baseline plus the
+  exec-sandbox hardening tail below): ptrace,
   syslog, the `*setuid` family, `capset`, mknod, the mount family
   (`mount`/`umount2`/`pivot_root`/`open_tree`/`move_mount`/`fsopen`/`fsconfig`/
   `fsmount`/`fspick`/`mount_setattr`), swap*, reboot, iopl/ioperm,
@@ -149,6 +150,14 @@ removed:
 - `socket` with any family other than `AF_UNIX` → `EPERM`
   (`AF_INET`, `AF_INET6`, netlink, packet);
 - `clone3` → `ENOSYS`, so glibc falls back to the inspected `clone` path.
+- the io_uring family (`io_uring_setup`/`enter`/`register`) → `EPERM`:
+  a recurring kernel LPE and seccomp-visibility surface; nothing a
+  coursework workload runs creates io_uring instances;
+- `connect`/`bind` → `EPERM`: Landlock does not mediate AF_UNIX `connect`,
+  so a DAC-permitted host socket (a world-writable dbus socket, for one)
+  would otherwise be dialable from inside the sandbox. `socketpair(2)` — the
+  only socket primitive multiprocessing needs — is a separate syscall and
+  stays available.
 
 Both filters carry seccompiler's architecture gate: a syscall issued with a
 foreign `AUDIT_ARCH` kills the process instead of being evaluated against the

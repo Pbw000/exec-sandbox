@@ -23,7 +23,10 @@
 //! rlimits, and drops to the configured unprivileged account before exec'ing
 //! the target program. With `--kill-after` the wrapper forks a root watchdog
 //! that SIGKILLs the student process group when the deadline expires, so the
-//! server can enforce timeouts without holding root itself.
+//! server can enforce timeouts without holding root itself. The seccomp
+//! filter also closes the io_uring family and denies `connect`/`bind` so
+//! DAC-permitted host AF_UNIX sockets (dbus, ...) stay unreachable;
+//! `socketpair(2)` remains available for multiprocessing.
 
 mod args;
 mod policy;

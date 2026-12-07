@@ -8,6 +8,17 @@
 //! syscalls, the mount family, module/BPF/kexec loaders, and the `*setuid`
 //! family so a compromised child cannot re-escalate.
 //!
+//! Two additions go beyond the `dip-exec` baseline. The io_uring family is a
+//! recurring kernel LPE and seccomp-visibility hole, and nothing a coursework
+//! workload runs needs it. `connect` and `bind` are denied outright: Landlock
+//! does not mediate AF_UNIX `connect`, so any host socket a DAC check permits
+//! (a world-writable dbus socket, for one) would otherwise be dialable from
+//! inside the sandbox. With every network family already refused at
+//! `socket(2)`, the two calls are reachable only from AF_UNIX — and without
+//! `bind`, even that family cannot set up a listening endpoint.
+//! `socketpair(2)` stays available, which is the only socket primitive
+//! multiprocessing needs.
+//!
 //! `seccompiler` filters are "match action / mismatch action" shaped, so the
 //! uniform `EPERM` rules go into one filter and the `clone3 -> ENOSYS` rule
 //! (glibc's fallback signal for `clone`) goes into a second one. Seccomp
@@ -49,9 +60,14 @@ const NAMESPACE_CLONE_BITS: [u64; 6] = [
 /// privilege gates for unprivileged callers and are denied outright.
 const BLOCKED_SOCKET_DOMAINS: [u64; 4] = [2, 10, 16, 17];
 
-/// Flat deny list: every invocation returns `EPERM`. The entry set mirrors
-/// the 47 syscalls blocked by `dip-exec` logic v0.1 (commit 7cd69e6).
-const BLOCKED_SYSCALLS: [libc::c_long; 47] = [
+/// Flat deny list: every invocation returns `EPERM`.
+///
+/// The first 47 entries mirror the `dip-exec` logic v0.1 baseline
+/// (commit 7cd69e6; upstream archived — this list is now the exec-sandbox
+/// baseline and moves only with deliberate hardening). The tail adds the
+/// io_uring family and the `connect`/`bind` pair; see the module
+/// documentation for why each is closed.
+const BLOCKED_SYSCALLS: [libc::c_long; 52] = [
     libc::SYS_ptrace,
     libc::SYS_syslog,
     libc::SYS_setuid,
@@ -99,6 +115,18 @@ const BLOCKED_SYSCALLS: [libc::c_long; 47] = [
     libc::SYS_fsmount,
     libc::SYS_fspick,
     libc::SYS_mount_setattr,
+    // ── exec-sandbox hardening beyond the dip-exec baseline ──
+    // io_uring: a recurring kernel LPE / seccomp-visibility surface; no
+    // coursework workload creates io_uring instances.
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    // connect/bind: Landlock does not mediate AF_UNIX `connect`, so a
+    // DAC-permitted host socket (world-writable dbus, ...) would be dialable.
+    // `socketpair(2)` — the multiprocessing primitive — is a separate syscall
+    // and stays available.
+    libc::SYS_connect,
+    libc::SYS_bind,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -206,26 +234,46 @@ mod tests {
     }
 
     #[test]
-    fn deny_list_matches_the_dip_exec_baseline() {
-        // Keep in lockstep with dip-exec's seccomp baseline (47 entries).
-        assert_eq!(BLOCKED_SYSCALLS.len(), 47);
-        for expected in [
-            libc::SYS_process_vm_readv,
-            libc::SYS_process_vm_writev,
-            libc::SYS_bpf,
-            libc::SYS_userfaultfd,
-            libc::SYS_finit_module,
-            libc::SYS_open_tree,
-            libc::SYS_move_mount,
-            libc::SYS_fsopen,
-            libc::SYS_fsconfig,
-            libc::SYS_fsmount,
-            libc::SYS_fspick,
-            libc::SYS_mount_setattr,
-        ] {
-            assert!(BLOCKED_SYSCALLS.contains(&expected), "missing {expected}");
-        }
+fn deny_list_matches_the_dip_exec_baseline() {
+    // 47 dip-exec v0.1 entries + 5 exec-sandbox hardening entries
+    // (io_uring family, connect/bind).
+    assert_eq!(BLOCKED_SYSCALLS.len(), 47 + 5);
+    for expected in [
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_bpf,
+        libc::SYS_userfaultfd,
+        libc::SYS_finit_module,
+        libc::SYS_open_tree,
+        libc::SYS_move_mount,
+        libc::SYS_fsopen,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
+        libc::SYS_mount_setattr,
+        // exec-sandbox hardening tail.
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        libc::SYS_connect,
+        libc::SYS_bind,
+    ] {
+        assert!(BLOCKED_SYSCALLS.contains(&expected), "missing {expected}");
     }
+}
+
+#[test]
+fn socketpair_and_socket_primitives_survive_the_connect_bind_deny() {
+    // The denial targets `connect`/`bind` only: the multiprocess socket
+    // primitives stay out of the deny list, or joblib-style workers would
+    // lose their socketpairs.
+    for required in [libc::SYS_socketpair, libc::SYS_socket] {
+        assert!(
+            !BLOCKED_SYSCALLS.contains(&required),
+            "{required} must stay available"
+        );
+    }
+}
 
     #[test]
     fn namespace_bits_cover_userns_and_netns_but_not_fork_primitives() {
