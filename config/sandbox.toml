@@ -94,7 +94,10 @@ hard = 512
 #   ro   read_file + read_dir
 #   rx   ro + execute
 #   x    execute only (directory traversal / exec)
-#   rw   full filesystem rights (every ABI-supported bit)
+#   rw   read/write/execute on the listed paths — every handled right except
+#        `MakeSym`: creating a symbolic link is denied anywhere in the sandbox
+#        (a link is judged by its name, and the server follows names that the
+#        model controls; see ruleset.rs "Why symlink creation is denied")
 #
 # `x "/"` is the smallest expression of Landlock's ancestor requirement:
 # every ancestor directory of a granted path needs EXECUTE before the path can

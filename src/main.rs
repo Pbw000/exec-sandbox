@@ -78,6 +78,7 @@ fn print_policy() {
             println!("  {class}: {path}");
         }
     }
+    println!("  symlink-create: denied (no MakeSym on any granted path)");
     println!(
         "  network: {}",
         if DENY_NETWORK {

@@ -108,7 +108,7 @@ hard = "1GiB"
 ro = ["/etc/passwd", ...]   # read_file + read_dir
 rx = ["/bin", ...]          # ro + execute
 x  = ["/"]                  # execute only (directory traversal / exec)
-rw = ["/dev/null"]          # full filesystem rights
+rw = ["/dev/null"]          # read/write, except creating symbolic links
 ```
 
 `soft`/`hard` accept a decimal value, `inf`, or a `K`/`M`/`G`
@@ -126,6 +126,13 @@ original wrapper (v1 core, `REFER` at v2 / Linux 5.19, `TRUNCATE` at v3 / 6.2,
 `IOCTL_DEV` at v5 / 6.10). Newer rights (`RESOLVE_UNIX` on v9, the UDP network
 scope on v10) are deliberately left unhandled so older and newer kernels behave
 the same way.
+
+Creating a symbolic link is denied everywhere (`MakeSym` is handled but granted
+on no path): Landlock judges a link by its name, never its target, so a granted
+`MakeSym` would let sandboxed code plant a link to any host path without
+breaking a rule — and the dip server opens model-controlled names in the same
+workspace (prompt sources, uploads) and follows them. Links that predate the
+policy still work, subject to the rights of whatever they point at.
 
 `--policy` prints the digest (`0x...` FNV-1a of the raw TOML bytes), the
 detected ABI, every rule and the limits, so a deployment can be verified

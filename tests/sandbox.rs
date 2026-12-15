@@ -89,6 +89,59 @@ fn writes_outside_cwd_are_denied() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// Creating a symbolic link is denied everywhere (`MakeSym` is handled but
+/// granted on no path): Landlock judges a link by its name, never its target,
+/// so a planted link could steer any name-following reader — the dip server
+/// opens model-controlled names (prompt sources, uploads) in this very
+/// directory. A regular file stays writable (see
+/// `writes_inside_cwd_are_allowed`).
+#[test]
+fn symbolic_links_cannot_be_created_in_the_writable_root() {
+    let Some(root) = sandbox_root("symlink") else {
+        return;
+    };
+    let student = root.join("student");
+    let output = run(
+        &student,
+        &[
+            "/bin/sh",
+            "-c",
+            "if ln -s /etc/passwd planted; then echo CREATED; else echo DENIED; fi",
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "DENIED",
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        !root.join("student/planted").exists(),
+        "a symbolic link was created in the writable root"
+    );
+
+    if python3_available() {
+        let output = run(
+            &student,
+            &[
+                "python3",
+                "-c",
+                "import os\ntry:\n    os.symlink('/etc/passwd', 'planted.py')\n    print('created')\nexcept OSError as error:\n    print(f'errno={error.errno}')",
+            ],
+        );
+        assert!(output.status.success(), "{}", describe(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "errno=13",
+            "{}",
+            describe(&output)
+        );
+        assert!(!root.join("student/planted.py").exists());
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn shared_read_only_paths_are_readable() {
     let Some(root) = sandbox_root("read") else {
@@ -243,7 +296,7 @@ raise SystemExit(0 if not bad else 1)
 }
 
 /// The baked rlimits must be visible inside the sandbox (bash `ulimit`
-/// reports soft limits): nproc 12, nofile 256, core 0 per sandbox.toml.
+/// reports soft limits): nproc 32, nofile 256, core 0 per sandbox.toml.
 #[test]
 fn rlimits_are_applied() {
     let Some(root) = sandbox_root("rlimit") else {
@@ -261,7 +314,7 @@ fn rlimits_are_applied() {
     );
     assert!(output.status.success(), "{}", describe(&output));
     let values = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    assert_eq!(values, "12 256 0", "soft limits inside the sandbox");
+    assert_eq!(values, "32 256 0", "soft limits inside the sandbox");
     fs::remove_dir_all(&root).unwrap();
 }
 

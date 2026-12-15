@@ -30,6 +30,10 @@ fn policy_dump_contains_the_baked_config() {
     assert!(text.contains("x: /"), "{text}");
     assert!(text.contains("rw: /dev/null"), "{text}");
     assert!(!text.lines().any(|line| line.trim() == "rw: /"), "{text}");
+    assert!(
+        text.contains("symlink-create: denied"),
+        "the shipped policy denies symlink creation: {text}"
+    );
     assert!(text.contains("rlimit Nproc: 32/48"), "{text}");
     assert!(text.contains("rlimit As: 1073741824/1073741824"), "{text}");
     assert!(

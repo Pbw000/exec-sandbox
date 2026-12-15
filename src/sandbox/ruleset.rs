@@ -8,14 +8,26 @@
 //!   `+Truncate` on V3, `+IoctlDev` on V5). Newer rights (`ResolveUnix`, the
 //!   UDP network scope, ...) are deliberately *not* handled so the policy
 //!   semantics stay identical to the original wrapper;
-//! * the writable root (`--cwd`) gets the full handled mask;
-//! * `ro` / `rx` / `x` / `rw` classes get the corresponding subsets;
+//! * the writable root (`--cwd`) and the `rw` class get the handled mask
+//!   *except* `MakeSym` — see "Why symlink creation is denied" below;
+//! * `ro` / `rx` / `x` classes get the corresponding subsets;
 //! * the network scope handles TCP bind/connect only when `network.deny` is
 //!   set (the TCP-only mask, not `AccessNet::from_all`, which would also
 //!   handle UDP on ABI v10).
 //!
 //! Everything must end up `FullyEnforced` with `no_new_privs`; anything less
 //! is a setup failure (the caller exits 126).
+//!
+//! # Why symlink creation is denied
+//!
+//! Landlock judges a symbolic link by its *name*, never by its target:
+//! granting `MakeSym` on the workspace would let sandboxed code plant a link
+//! to any path on the host — including files the sandbox itself may not read —
+//! without breaking a single rule. The dip server opens model-controlled
+//! names in that same workspace (prompt sources, uploads), and a write or a
+//! read through such a name would follow the link. The writable rules below
+//! therefore grant every handled right *except* `MakeSym`; a link that
+//! predates this policy still obeys the rights of whatever it points at.
 
 use std::path::{Path, PathBuf};
 
@@ -110,12 +122,17 @@ pub fn build(abi: ABI, writable_root: &Path, debug: bool) -> Result<RulesetCreat
     }
     let mut created = ruleset.create().map_err(Error::Create)?;
 
-    created = add_path(created, writable_root, handled, debug)?;
+    // Writing: everything the ABI can handle except creating a symbolic link
+    // (see "Why symlink creation is denied" above). `MakeSym` stays *handled*
+    // — removing it from the handled mask would allow links, not deny them.
+    let grant = handled & !AccessFs::MakeSym;
+
+    created = add_path(created, writable_root, grant, debug)?;
 
     let read_only = AccessFs::ReadFile | AccessFs::ReadDir;
     let read_exec = read_only | AccessFs::Execute;
     let groups: [(&[&str], BitFlags<AccessFs>); 4] = [
-        (RW_PATHS, handled),
+        (RW_PATHS, grant),
         (RX_PATHS, read_exec),
         (RO_PATHS, read_only),
         (X_PATHS, AccessFs::Execute.into()),
